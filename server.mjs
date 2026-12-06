@@ -41,6 +41,11 @@ const BOARDS = {
   "6": { store: "RANKED_SEASON6_LB", encoding: "raw-rating", scoreLabel: "Stored rating" },
   "5": { store: "RankedSeason5Leaderboard", encoding: "raw-rating", scoreLabel: "Stored score" }
 };
+const CURRENT_SEASON = "9";
+const SESSION_HISTORY = {
+  store: "SRC_PLAYER_SESSIONS_S9_HISTORY_V1",
+  order: "SRC_PLAYER_SESSIONS_S9_HISTORY_ORDER_V1"
+};
 
 const pendingOAuth = new Map();
 const cache = new Map();
@@ -75,9 +80,16 @@ function parseCookies(header = "") {
   return result;
 }
 
+function requestIsSecure(req) {
+  const forwardedProto = String(req.headers["x-forwarded-proto"] || "")
+    .split(",")[0].trim().toLowerCase();
+  return forwardedProto === "https" || baseUrl.startsWith("https://");
+}
+
 function sessionUser(req) {
   if (sessionSecret.length < 32) return null;
-  const raw = parseCookies(req.headers.cookie || "").src_session;
+  const cookies = parseCookies(req.headers.cookie || "");
+  const raw = cookies["__Host-src_session"] || cookies.src_session;
   if (!raw) return null;
   const separator = raw.lastIndexOf(".");
   if (separator <= 0) return null;
@@ -87,24 +99,37 @@ function sessionUser(req) {
   if (!safeEqual(signature, expected)) return null;
   try {
     const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8"));
-    if (parsed.expiresAt < Date.now() || !parsed.user?.id || parsed.user.eligible !== true) return null;
+    if (!Number.isFinite(parsed.expiresAt) || parsed.expiresAt < Date.now() ||
+        !parsed.user?.id || parsed.user.eligible !== true) return null;
     return parsed.user;
   } catch {
     return null;
   }
 }
 
-function setSession(res, user) {
-  const payload = Buffer.from(JSON.stringify({ user, expiresAt: Date.now() + 14 * 24 * 60 * 60 * 1000 })).toString("base64url");
+function setSession(res, user, req) {
+  const expiresAt = Date.now() + 14 * 24 * 60 * 60 * 1000;
+  const payload = Buffer.from(JSON.stringify({ user, expiresAt })).toString("base64url");
   const signature = createHmac("sha256", sessionSecret).update(payload).digest("base64url");
-  const secure = baseUrl.startsWith("https://") ? "; Secure" : "";
-  res.setHeader("Set-Cookie", "src_session=" + encodeURIComponent(payload + "." + signature) +
-    "; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600" + secure);
+  const token = encodeURIComponent(payload + "." + signature);
+  const secure = requestIsSecure(req);
+  const cookieName = secure ? "__Host-src_session" : "src_session";
+  const secureAttribute = secure ? "; Secure" : "";
+  const cookie = cookieName + "=" + token +
+    "; Path=/; HttpOnly; SameSite=Lax; Max-Age=1209600; Expires=" +
+    new Date(expiresAt).toUTCString() + secureAttribute;
+  const clearLegacy = secure
+    ? "src_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure"
+    : null;
+  res.setHeader("Set-Cookie", clearLegacy ? [cookie, clearLegacy] : cookie);
 }
 
-function clearSession(res) {
-  const secure = baseUrl.startsWith("https://") ? "; Secure" : "";
-  res.setHeader("Set-Cookie", "src_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" + secure);
+function clearSession(res, req) {
+  const secure = requestIsSecure(req) ? "; Secure" : "";
+  res.setHeader("Set-Cookie", [
+    "__Host-src_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Secure",
+    "src_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT" + secure
+  ]);
 }
 
 function withCache(key, ttlMs, load) {
@@ -118,11 +143,31 @@ function withCache(key, ttlMs, load) {
 
 async function cloudGet(resource, allowMissing = false) {
   if (!apiKey) throw new Error("Open Cloud key is not configured");
-  const response = await fetch("https://apis.roblox.com/cloud/v2/universes/" +
-    encodeURIComponent(universeId) + resource, { headers: { "x-api-key": apiKey } });
-  if (allowMissing && response.status === 404) return null;
-  if (!response.ok) throw new Error("Open Cloud read failed with HTTP " + response.status);
-  return response.json();
+  const endpoint = "https://apis.roblox.com/cloud/v2/universes/" +
+    encodeURIComponent(universeId) + resource;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    let response;
+    try {
+      response = await fetch(endpoint, { headers: { "x-api-key": apiKey } });
+    } catch (error) {
+      if (attempt === 2) throw error;
+      await new Promise(resolve => setTimeout(resolve, 250 * (2 ** attempt)));
+      continue;
+    }
+    if (allowMissing && response.status === 404) return null;
+    if (response.ok) return response.json();
+    if ((response.status === 429 || response.status >= 500) && attempt < 2) {
+      const retryAfter = Number(response.headers.get("retry-after"));
+      const delayMs = Number.isFinite(retryAfter) && retryAfter > 0
+        ? Math.min(retryAfter * 1000, 3000)
+        : 250 * (2 ** attempt);
+      await response.body?.cancel();
+      await new Promise(resolve => setTimeout(resolve, delayMs));
+      continue;
+    }
+    throw new Error("Open Cloud read failed with HTTP " + response.status);
+  }
+  throw new Error("Open Cloud read failed after retries");
 }
 
 function storePath(store, key) {
@@ -146,9 +191,15 @@ function orderedPath(store, maxPageSize) {
     "/scopes/global/entries?" + query.toString();
 }
 
-async function orderedEntries(store, maxPageSize) {
-  const response = await cloudGet(orderedPath(store, maxPageSize));
-  return response.orderedDataStoreEntries || [];
+async function orderedEntries(store, maxPageSize, allowMissing = false) {
+  const response = await cloudGet(orderedPath(store, maxPageSize), allowMissing);
+  return response?.orderedDataStoreEntries || [];
+}
+
+async function orderedEntry(store, key) {
+  const path = "/ordered-data-stores/" + encodeURIComponent(store) +
+    "/scopes/global/entries/" + encodeURIComponent(String(key));
+  return cloudGet(path, true);
 }
 
 function tierName(level) {
@@ -181,6 +232,60 @@ async function peakFor(id) {
 
 async function publicPlayerMeta(id) {
   return withCache("public-meta:" + id, 60_000, () => readStoreValue("SRC_PUBLIC_PLAYER_META_V1", id));
+}
+
+function safeCounter(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.max(0, Math.floor(number)) : null;
+}
+
+function profileDataFromStore(record) {
+  const rootRecord = record && typeof record === "object" ? record : {};
+  const playerData = rootRecord.PlayerData || rootRecord.playerData || rootRecord;
+  const savedStats = playerData.Stats || rootRecord.Stats || {};
+  const savedRanked = playerData.Ranked || rootRecord.Ranked || {};
+  const playerLevel = savedStats.PlayerLevel || savedStats.playerLevel || {};
+  const placement = savedRanked.Placement || savedRanked.placement || {};
+
+  return {
+    stats: {
+      level: safeCounter(playerLevel.Level ?? playerData.Level),
+      xp: safeCounter(playerLevel.XP ?? playerData.XP),
+      wins: safeCounter(savedStats.Wins ?? playerData.Wins),
+      winStreak: safeCounter(savedStats.Winstreak ?? playerData.Winstreak),
+      totalKills: safeCounter(savedStats.TotalKills),
+      totalAssists: safeCounter(savedStats.TotalAssists),
+      totalDamage: safeCounter(savedStats.TotalDamage)
+    },
+    ranked: {
+      rank: safeCounter(savedRanked.Rank),
+      rp: safeCounter(savedRanked.RP)
+    },
+    placement: {
+      matches: safeCounter(placement.Matches),
+      wins: safeCounter(placement.Wins),
+      losses: safeCounter(placement.Losses)
+    }
+  };
+}
+
+async function currentSeasonRank(userId, savedRanked = {}) {
+  let rankLevel = safeCounter(savedRanked.rank);
+  let rp = safeCounter(savedRanked.rp);
+  try {
+    const entry = await orderedEntry(BOARDS[CURRENT_SEASON].store, userId);
+    const score = Number(entry?.value);
+    if (Number.isFinite(score) && score >= 0) {
+      rankLevel = Math.floor(score / 1_000_000_000);
+      rp = Math.floor(score - rankLevel * 1_000_000_000);
+    }
+  } catch {}
+  return {
+    level: rankLevel,
+    name: rankLevel > 25 ? "Rank " + rankLevel : tierName(rankLevel ?? 0),
+    rp
+  };
 }
 
 async function addPublicFlags(players) {
@@ -275,14 +380,33 @@ async function loadLive() {
 
 async function loadSessions() {
   const query = new URLSearchParams({ maxPageSize: "100", orderBy: "desc" });
-  const response = await cloudGet("/memory-store/sorted-maps/SRC_PLAYER_SESSIONS_S9_V1/items?" + query);
+  const [response, historyRows] = await Promise.all([
+    cloudGet("/memory-store/sorted-maps/SRC_PLAYER_SESSIONS_S9_V1/items?" + query),
+    recentSessionHistory(50)
+  ]);
   const cutoff = Math.floor(Date.now() / 1000) - 55;
-  const players = (response.items || [])
-    .map(item => decodeStoredValue(item.value))
-    .filter(player => player && Number(player.userId) > 0)
-    .map(player => ({ ...player, status: Number(player.lastSeenAt || 0) >= cutoff ? "online" : "offline" }))
+  const playersById = new Map();
+  for (const player of historyRows) {
+    playersById.set(String(player.userId), { ...player, status: "offline" });
+  }
+  for (const item of response.items || []) {
+    const player = decodeStoredValue(item.value);
+    if (!player || Number(player.userId) <= 0) continue;
+    const current = {
+      ...player,
+      status: Number(player.lastSeenAt || 0) >= cutoff ? "online" : "offline"
+    };
+    const key = String(current.userId);
+    const previous = playersById.get(key);
+    if (!previous || current.status === "online" ||
+        Number(current.lastSeenAt || 0) >= Number(previous.lastSeenAt || 0)) {
+      playersById.set(key, current);
+    }
+  }
+  const players = [...playersById.values()]
     .sort((a, b) => Number(b.status === "online") - Number(a.status === "online") ||
-      Number(b.lastSeenAt || 0) - Number(a.lastSeenAt || 0));
+      Number(b.lastSeenAt || 0) - Number(a.lastSeenAt || 0))
+    .slice(0, 100);
   await addPublicFlags(players);
   return players;
 }
@@ -295,13 +419,30 @@ async function loadMatchById(id) {
   return record;
 }
 
+async function recentSessionHistory(limit = 50) {
+  const boundedLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
+  return withCache("session-history:list:" + boundedLimit, 30_000, async () => {
+    const entries = await orderedEntries(SESSION_HISTORY.order, boundedLimit, true);
+    const records = [];
+    for (let start = 0; start < entries.length; start += 10) {
+      const batch = entries.slice(start, start + 10);
+      const values = await Promise.all(batch.map(entry =>
+        withCache("session-history:" + entry.id, 60_000, () =>
+          readStoreValue(SESSION_HISTORY.store, entry.id))
+      ));
+      records.push(...values.filter(record => record && Number(record.userId) > 0));
+    }
+    return records;
+  });
+}
+
 async function recentMatches(limit = 40, userId = null) {
   const boundedLimit = Math.max(1, Math.min(Number(limit) || 40, 100));
   const entries = await orderedEntries("SRC_MATCH_HISTORY_S9_ORDER", boundedLimit);
   const rows = [];
   for (let start = 0; start < entries.length; start += 8) {
     const batch = entries.slice(start, start + 8);
-    const matches = await Promise.all(batch.map(entry => loadMatchById(entry.id).catch(() => null)));
+    const matches = await Promise.all(batch.map(entry => loadMatchById(entry.id)));
     rows.push(...matches.filter(Boolean));
   }
   rows.sort((a, b) => Number(b.endedAt || b.startedAt || 0) - Number(a.endedAt || a.startedAt || 0));
@@ -314,7 +455,10 @@ async function recentMatches(limit = 40, userId = null) {
 }
 
 async function loadStats() {
-  const matches = await recentMatches(100);
+  const [matches, currentBoard] = await Promise.all([
+    recentMatches(100),
+    withCache("board:" + CURRENT_SEASON, 15_000, () => loadBoard(CURRENT_SEASON))
+  ]);
   const runics = new Map();
   const skins = new Map();
   let participantCount = 0;
@@ -334,7 +478,14 @@ async function loadStats() {
     .map(([name, count]) => ({ name, count }))
     .sort((a, b) => b.count - a.count)
     .slice(0, 10);
-  return { matchCount: matches.length, participantCount, runics: ranked(runics), skins: ranked(skins) };
+  return {
+    season: CURRENT_SEASON,
+    leaderboardStatistics: currentBoard.statistics || null,
+    matchCount: matches.length,
+    participantCount,
+    runics: ranked(runics),
+    skins: ranked(skins)
+  };
 }
 
 async function isEligible(userId) {
@@ -542,7 +693,7 @@ const server = createServer(async (req, res) => {
         username: String(profile.preferred_username || profile.name || "Roblox player").slice(0, 32),
         displayName: String(profile.name || profile.nickname || profile.preferred_username || "Roblox player").slice(0, 32),
         eligible: true
-      });
+      }, req);
       res.writeHead(302, { Location: "/?login=ok", "Cache-Control": "no-store" });
       return res.end();
     } catch (error) {
@@ -551,7 +702,7 @@ const server = createServer(async (req, res) => {
   }
 
   if (req.method === "GET" && pathname === "/auth/logout") {
-    clearSession(res);
+    clearSession(res, req);
     res.writeHead(302, { Location: "/" });
     return res.end();
   }
@@ -595,6 +746,38 @@ const server = createServer(async (req, res) => {
       return jsonResponseError(res, error);
     }
   }
+  if (req.method === "GET" && pathname === "/api/profile/me") {
+    if (!user) return sendJson(res, 401, { error: "Connect your Roblox account to view your profile." });
+    try {
+      const saved = await withCache("profile-data:" + user.id, 30_000, () =>
+        readStoreValue("Data", user.id));
+      const data = profileDataFromStore(saved);
+      const [rank, peak, matches, meta] = await Promise.all([
+        currentSeasonRank(user.id, data.ranked),
+        peakFor(user.id).catch(() => null),
+        withCache("profile-matches:" + user.id, 12_000, () => recentMatches(100, user.id)).catch(() => []),
+        publicPlayerMeta(user.id).catch(() => null)
+      ]);
+      const showNationality = meta?.showNationality === true;
+      return sendJson(res, 200, {
+        userId: Number(user.id),
+        username: user.username,
+        displayName: user.displayName,
+        season: CURRENT_SEASON,
+        nationality: showNationality && typeof meta.nationality === "string"
+          ? meta.nationality.slice(0, 64) : null,
+        flag: showNationality && typeof meta.flag === "string" && meta.flag.length <= 8
+          ? meta.flag : null,
+        rank,
+        peak,
+        stats: data.stats,
+        placement: data.placement,
+        matches
+      });
+    } catch (error) {
+      return jsonResponseError(res, error);
+    }
+  }
   if (req.method === "GET" && pathname.startsWith("/api/profile/")) {
     const userId = pathname.slice("/api/profile/".length);
     if (!/^[1-9][0-9]{0,19}$/.test(userId)) return sendJson(res, 400, { error: "Invalid user ID." });
@@ -604,11 +787,15 @@ const server = createServer(async (req, res) => {
         withCache("profile-matches:" + userId, 12_000, () => recentMatches(100, userId))
       ]);
       let flag;
+      let nationality;
       try {
         const meta = await publicPlayerMeta(userId);
-        if (meta?.showNationality === true && typeof meta.flag === "string") flag = meta.flag;
+        if (meta?.showNationality === true) {
+          if (typeof meta.flag === "string" && meta.flag.length <= 8) flag = meta.flag;
+          if (typeof meta.nationality === "string") nationality = meta.nationality.slice(0, 64);
+        }
       } catch {}
-      return sendJson(res, 200, { userId: Number(userId), peak, matches, flag });
+      return sendJson(res, 200, { userId: Number(userId), peak, matches, flag, nationality });
     } catch (error) {
       return jsonResponseError(res, error);
     }
