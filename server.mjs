@@ -436,24 +436,48 @@ async function recentSessionHistory(limit = 50) {
   });
 }
 
+async function recentCompletedMatches(limit = 100) {
+  const boundedLimit = Math.max(1, Math.min(Number(limit) || 100, 100));
+  const query = new URLSearchParams({ maxPageSize: String(boundedLimit), orderBy: "desc" });
+  const response = await cloudGet(
+    "/memory-store/sorted-maps/SRC_LIVE_MATCHES_S9/items?" + query,
+    true
+  );
+  return (response?.items || [])
+    .map(item => decodeStoredValue(item.value))
+    .filter(match => match && match.status === "completed" &&
+      Number(match.season || CURRENT_SEASON) === Number(CURRENT_SEASON));
+}
+
 async function recentMatches(limit = 40, userId = null) {
   const boundedLimit = Math.max(1, Math.min(Number(limit) || 40, 100));
-  const entries = await orderedEntries("SRC_MATCH_HISTORY_S9_ORDER", boundedLimit);
+  const [entries, fallbackMatches] = await Promise.all([
+    orderedEntries("SRC_MATCH_HISTORY_S9_ORDER", boundedLimit),
+    recentCompletedMatches(boundedLimit).catch(() => [])
+  ]);
   const rows = [];
   for (let start = 0; start < entries.length; start += 8) {
     const batch = entries.slice(start, start + 8);
     const matches = await Promise.all(batch.map(entry => loadMatchById(entry.id)));
     rows.push(...matches.filter(Boolean));
   }
-  rows.sort((a, b) => Number(b.endedAt || b.startedAt || 0) - Number(a.endedAt || a.startedAt || 0));
-  await addPublicFlags(rows.flatMap(match => match.players || []));
+  const byId = new Map();
+  for (const match of fallbackMatches) {
+    byId.set(String(match.id || match.endedAt || match.startedAt), match);
+  }
+  for (const match of rows) {
+    byId.set(String(match.id || match.endedAt || match.startedAt), match);
+  }
+  const merged = [...byId.values()]
+    .sort((a, b) => Number(b.endedAt || b.startedAt || 0) - Number(a.endedAt || a.startedAt || 0))
+    .slice(0, boundedLimit);
+  await addPublicFlags(merged.flatMap(match => match.players || []));
   if (userId) {
     const wanted = Number(userId);
-    return rows.filter(match => (match.players || []).some(player => Number(player.userId) === wanted));
+    return merged.filter(match => (match.players || []).some(player => Number(player.userId) === wanted));
   }
-  return rows;
+  return merged;
 }
-
 async function loadStats() {
   const [matches, currentBoard] = await Promise.all([
     recentMatches(100),
