@@ -6,7 +6,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
-const publicDir = path.join(root, "public");
+const publicFiles = new Map([
+  ["/", "index.html"],
+  ["/index.html", "index.html"],
+  ["/src-logo.png", "src-logo.png"]
+]);
 if (existsSync(path.join(root, ".env"))) {
   const envText = readFileSync(path.join(root, ".env"), "utf8");
   for (const line of envText.split(/\r?\n/)) {
@@ -393,14 +397,12 @@ function jsonResponseError(res, error, status = 503) {
 }
 
 async function staticFile(res, pathname) {
-  let requested;
-  try { requested = pathname === "/" ? "/index.html" : decodeURIComponent(pathname); }
-  catch { res.writeHead(400); return res.end(); }
-  const file = path.resolve(publicDir, "." + requested);
-  if (!file.startsWith(publicDir + path.sep) && file !== path.join(publicDir, "index.html")) {
+  const fileName = publicFiles.get(pathname);
+  if (!fileName) {
     res.writeHead(404);
     return res.end();
   }
+  const file = path.join(root, fileName);
   const types = {
     ".html": "text/html; charset=utf-8",
     ".png": "image/png",
