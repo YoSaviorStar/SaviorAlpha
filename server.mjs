@@ -686,4 +686,3 @@ const server = createServer(async (req, res) => {
 await mkdir(path.dirname(stateFile), { recursive: true });
 await initVotes();
 server.listen(port, () => console.log("SRC Ranked Community listening on port " + port));
-
